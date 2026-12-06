@@ -96,6 +96,10 @@ struct FileStoreLocation: Sendable {
         baseDirectory.appendingPathComponent("tokens.json", isDirectory: false)
     }
 
+    var personalAPIKeyURL: URL {
+        baseDirectory.appendingPathComponent("personal_api_key.json", isDirectory: false)
+    }
+
     private static func resolveBaseDirectory(_ path: String) -> URL {
         let expanded = (path as NSString).expandingTildeInPath
         let resolved: String
@@ -251,4 +255,84 @@ private func removeFileIfExists(_ url: URL) throws {
         return
     }
     try FileManager.default.removeItem(at: url)
+}
+
+// MARK: - Personal API Key
+
+protocol PersonalAPIKeyStore: Sendable {
+    func saveAPIKey(_ apiKey: String) throws
+    func getAPIKey() throws -> String?
+    func deleteAPIKey() throws
+}
+
+struct KeychainPersonalAPIKeyStore: PersonalAPIKeyStore {
+    private let service = "ai.divehub.garth.credentials"
+    private let account = "garmin_personal_api_key"
+
+    func saveAPIKey(_ apiKey: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: Data(apiKey.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+
+        SecItemDelete(query as CFDictionary)
+
+        let status = SecItemAdd(query as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw GarthError.tokenExchangeFailed("Failed to save personal API key: \(status)")
+        }
+    }
+
+    func getAPIKey() throws -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func deleteAPIKey() throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+struct FilePersonalAPIKeyStore: PersonalAPIKeyStore {
+    let location: FileStoreLocation
+
+    init(location: FileStoreLocation = FileStoreLocation()) {
+        self.location = location
+    }
+
+    func saveAPIKey(_ apiKey: String) throws {
+        try writeJSON(StoredAPIKey(apiKey: apiKey), to: location.personalAPIKeyURL)
+    }
+
+    func getAPIKey() throws -> String? {
+        try readJSON(StoredAPIKey.self, from: location.personalAPIKeyURL)?.apiKey
+    }
+
+    func deleteAPIKey() throws {
+        try removeFileIfExists(location.personalAPIKeyURL)
+    }
+}
+
+private struct StoredAPIKey: Codable {
+    let apiKey: String
 }

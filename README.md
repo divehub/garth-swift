@@ -8,6 +8,7 @@ A Swift package for Garmin Connect API authentication, inspired by the Python [g
 - **Automatic Token Refresh** - OAuth2 tokens are automatically refreshed using the long-lived OAuth1 token
 - **Secure Keychain Storage** - Tokens are stored securely in the system Keychain
 - **SSO Login with MFA Support** - Built-in SSO flow with optional MFA handler
+- **Personal API Key Support** - Use a Garmin Connect personal API key instead of username/password
 - **Modern Swift Concurrency** - Built with async/await and actors for thread safety
 - **Thundering Herd Prevention** - Concurrent refresh requests are coalesced into a single network call
 - **Multi-Domain Support** - Works with garmin.com, garmin.cn, and other regional domains
@@ -60,6 +61,40 @@ try await client.saveTokens(oauth1Token: oauth1Token, oauth2Token: oauth2Token)
 // 4. Make API requests (auto-refreshes OAuth2 if needed)
 let profileData = try await client.getUserProfile()
 ```
+
+### Personal API Key
+
+Garmin Connect can issue a personal API key for your own data
+(Garmin Connect > Settings > Personal API Token, or
+`https://connect.garmin.com/app/settings/personalApiToken`). With a key there is no SSO, MFA,
+or OAuth consumer secret:
+
+```swift
+let client = GarthClient(personalAPIKey: "your-personal-api-key")
+
+// List activities and download the original FIT file (zip), as with OAuth login
+let activities = try await client.connectAPI(
+    "/activitylist-service/activities/search/activities?activityType=diving&start=0&limit=20"
+)
+let zip = try await client.connectAPI("/download-service/files/activity/12345678901")
+```
+
+How it works:
+
+- The key is exchanged for an access token at
+  `POST https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token`
+  with `Authorization: ApiKey <key>`. The token is a JWT valid for 24 hours; there is no refresh
+  token, so the client requests a new one when it expires, or once after a 401.
+- Requests go to `https://personal.connectapi.<domain>`, which serves a **read-only subset** of the
+  Connect API: activity list, activity details and file download, and daily health, sleep, HRV,
+  weight and user settings endpoints. Endpoints outside that set (for example devices, lifetime
+  statistics and the social profile) return 404.
+- `getTokenStatus()`, `saveTokens(...)` and `refreshToken()` are OAuth-only and throw
+  `GarthError.unsupportedWithPersonalAPIKey`. A rejected key throws `GarthError.invalidPersonalAPIKey`.
+- The client does not store the key. To skip the token exchange on launch, pass a saved token as
+  `initialToken:`; `client.personalAPIAuthenticator?.currentToken` returns the current one.
+- Keys expire after 30, 90 or 180 days or one year, as chosen when created. Garmin intends them
+  for personal use, not for applications serving other users.
 
 ### MFA Handling
 
@@ -239,11 +274,16 @@ swift run GarminCLI
 
 # Commands
 swift run GarminCLI login           # Login with username/password
+swift run GarminCLI login-api-key --key-file ~/garmin_api_key  # Or use a personal API key
 swift run GarminCLI profile         # Fetch user profile
 swift run GarminCLI refresh         # Force token refresh
 swift run GarminCLI status          # Show auth status
-swift run GarminCLI logout          # Clear stored credentials
+swift run GarminCLI logout          # Clear stored credentials and the personal API key
 ```
+
+With a personal API key stored, `list-dives`, `get-activity` and `refresh` use it automatically.
+`profile` shows user settings instead of the social profile, `list-dives` omits the lifetime
+total, and `list-devices` is unavailable.
 
 ## Testing
 
@@ -258,6 +298,7 @@ The test suite includes:
 - Auto-refresh behavior
 - Thundering herd prevention
 - Token storage operations
+- Personal API key token exchange, caching, and 401 retry
 
 ## License
 
