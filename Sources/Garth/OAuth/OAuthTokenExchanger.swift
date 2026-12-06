@@ -21,7 +21,7 @@ public struct OAuthTokenExchanger: TokenExchanger, Sendable {
     private let consumerSecret: String
 
     /// User-Agent header value (mimics official Garmin app)
-    private let userAgent = "com.garmin.android.apps.connectmobile"
+    private let userAgent = GarminUserAgent.connectMobile
 
     /// Creates a new OAuthTokenExchanger.
     /// - Parameters:

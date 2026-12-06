@@ -719,17 +719,14 @@ struct GarminCLI {
         """)
     }
 
+    /// Returns the embedded consumer credentials, or loads them from an override URL
+    /// (e.g. a mock server's `oauth_consumer.json` when `--endpoint` is used).
     static func fetchOAuthConsumer(oauthConsumerURL: URL? = nil) async throws -> (key: String, secret: String) {
-        let url = oauthConsumerURL ?? URL(string: "https://thegarth.s3.amazonaws.com/oauth_consumer.json")!
-        let (data, _) = try await URLSession.shared.data(from: url)
-
-        struct Consumer: Decodable {
-            let consumer_key: String
-            let consumer_secret: String
+        guard let oauthConsumerURL else {
+            return (OAuthConsumer.default.key, OAuthConsumer.default.secret)
         }
-
-        let consumer = try JSONDecoder().decode(Consumer.self, from: data)
-        return (consumer.consumer_key, consumer.consumer_secret)
+        let consumer = try await OAuthConsumer.load(from: oauthConsumerURL)
+        return (consumer.key, consumer.secret)
     }
 
     static func storedAPIKey(context: CLIContext) throws -> String? {

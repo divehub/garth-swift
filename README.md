@@ -49,11 +49,8 @@ let (oauth1Token, oauth2Token) = try await ssoClient.login(
     }
 )
 
-// 2. Create a client with OAuth consumer credentials
-let client = GarthClient(
-    consumerKey: "your_consumer_key",
-    consumerSecret: "your_consumer_secret"
-)
+// 2. Create a client (uses the embedded OAuth consumer credentials)
+let client = GarthClient()
 
 // 3. Save tokens (persisted to Keychain)
 try await client.saveTokens(oauth1Token: oauth1Token, oauth2Token: oauth2Token)
@@ -102,13 +99,23 @@ If Garmin requires MFA, `SSOClient.login` will call the `mfaHandler` you provide
 
 ### OAuth Consumer Credentials
 
-`GarthClient` needs the OAuth consumer key/secret to sign token refresh requests. The CLI loads these from:
+Login and token refresh are signed with the Garmin Connect mobile app's OAuth consumer key and secret.
+Python garth served them from `https://thegarth.s3.amazonaws.com/oauth_consumer.json`. garth is
+[deprecated](https://github.com/matin/garth/discussions/222), so this package embeds a copy as
+`OAuthConsumer.default`, and neither `SSOClient`, `GarthClient` nor the CLI fetches it over the network.
 
-```
-https://thegarth.s3.amazonaws.com/oauth_consumer.json
+If Garmin rotates the credentials, pass your own:
+
+```swift
+let consumer = try await OAuthConsumer.load(from: URL(string: "https://example.com/oauth_consumer.json")!)
+// or: OAuthConsumer(key: "...", secret: "...")
+
+let ssoClient = SSOClient(oauthConsumer: consumer)
+let client = GarthClient(consumerKey: consumer.key, consumerSecret: consumer.secret)
 ```
 
-You can use the same endpoint or provide your own credentials.
+All requests send the User-Agent `com.garmin.android.apps.connectmobile`. Garmin's Cloudflare
+setup blocks garth's former iOS value, `GCM-iOS-5.7.2.1`.
 
 ## Token Lifecycle
 

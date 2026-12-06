@@ -268,6 +268,21 @@ struct PersonalAPIRequestTests {
         #expect(StubURLProtocol.requests.count == 4)
     }
 
+    @Test("API requests use the same User-Agent as SSO login")
+    func apiUserAgent() async throws {
+        let jwt = makeJWT(claims: ["exp": Date().timeIntervalSince1970 + 86400])
+        StubURLProtocol.reset { request in
+            request.url?.path.hasPrefix("/personalapitoken-service") == true
+                ? (200, Data(jwt.utf8)) : (200, Data("[]".utf8))
+        }
+
+        let client = GarthClient(personalAPIKey: "k", session: StubURLProtocol.makeSession())
+        _ = try await client.connectAPI("/activity-service/activity/1")
+
+        let apiRequest = try #require(StubURLProtocol.requests.last)
+        #expect(apiRequest.value(forHTTPHeaderField: "User-Agent") == "com.garmin.android.apps.connectmobile")
+    }
+
     @Test("OAuth-only operations throw for a personal API key client")
     func oauthOnlyOperations() async throws {
         let client = GarthClient(personalAPIKey: "k", session: StubURLProtocol.makeSession())
@@ -283,4 +298,25 @@ final class Counter: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0
     func next() -> Int { lock.withLock { value += 1; return value } }
+}
+
+// MARK: - OAuth consumer and User-Agent
+
+@Suite("OAuthConsumer")
+struct OAuthConsumerTests {
+    @Test("Embedded consumer is present")
+    func embeddedDefault() {
+        #expect(!OAuthConsumer.default.key.isEmpty)
+        #expect(!OAuthConsumer.default.secret.isEmpty)
+    }
+
+    @Test("Loads oauth_consumer.json from a file URL")
+    func loadsFromFile() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oauth_consumer-\(UUID().uuidString).json")
+        try Data(#"{"consumer_key":"k","consumer_secret":"s"}"#.utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        #expect(try await OAuthConsumer.load(from: url) == OAuthConsumer(key: "k", secret: "s"))
+    }
 }

@@ -13,17 +13,19 @@ public struct SSOClient: Sendable {
     /// Optional base URL override for Connect API requests.
     public let connectAPIBaseURL: URL?
 
-    /// Optional base URL override for OAuth consumer credentials.
+    /// Optional URL of an `oauth_consumer.json` to load consumer credentials from.
+    /// Used only when `oauthConsumer` is nil.
     public let oauthConsumerURL: URL?
+
+    /// OAuth consumer credentials. When nil and no `oauthConsumerURL` is given,
+    /// the embedded `OAuthConsumer.default` is used.
+    public let oauthConsumer: OAuthConsumer?
 
     /// URLSession for network requests
     private let session: URLSession
 
     /// User-Agent header value
-    private let userAgent = "com.garmin.android.apps.connectmobile"
-
-    /// OAuth consumer credentials URL
-    private static let oauthConsumerURL = "https://thegarth.s3.amazonaws.com/oauth_consumer.json"
+    private let userAgent = GarminUserAgent.connectMobile
 
     /// Regex patterns
     private static let csrfPattern = try! NSRegularExpression(pattern: #"name="_csrf"\s+value="(.+?)""#)
@@ -35,13 +37,15 @@ public struct SSOClient: Sendable {
         session: URLSession = .shared,
         ssoBaseURL: URL? = nil,
         connectAPIBaseURL: URL? = nil,
-        oauthConsumerURL: URL? = nil
+        oauthConsumerURL: URL? = nil,
+        oauthConsumer: OAuthConsumer? = nil
     ) {
         self.domain = domain
         self.session = session
         self.ssoBaseURL = ssoBaseURL
         self.connectAPIBaseURL = connectAPIBaseURL
         self.oauthConsumerURL = oauthConsumerURL
+        self.oauthConsumer = oauthConsumer
     }
 
     /// Performs full SSO login flow with username and password.
@@ -138,7 +142,7 @@ public struct SSOClient: Sendable {
     /// Completes login by exchanging ticket for OAuth tokens.
     private func completeLogin(ticket: String) async throws -> (OAuth1Token, OAuth2Token) {
         // Get OAuth consumer credentials
-        let consumer = try await fetchOAuthConsumer()
+        let consumer = try await resolvedOAuthConsumer()
 
         // Get OAuth1 token using ticket
         let oauth1 = try await getOAuth1Token(ticket: ticket, consumer: consumer)
@@ -156,24 +160,15 @@ public struct SSOClient: Sendable {
         return (oauth1, oauth2)
     }
 
-    /// Fetches OAuth consumer credentials from a remote or local URL.
-    private func fetchOAuthConsumer() async throws -> OAuthConsumer {
-        let url = try resolvedOAuthConsumerURL()
-        let data: Data
-        if url.isFileURL {
-            data = try Data(contentsOf: url)
-        } else {
-            let (remoteData, _) = try await session.data(from: url)
-            data = remoteData
+    /// Returns the consumer credentials: explicit, loaded from the override URL, or embedded.
+    private func resolvedOAuthConsumer() async throws -> OAuthConsumer {
+        if let oauthConsumer {
+            return oauthConsumer
         }
-
-        struct ConsumerResponse: Decodable {
-            let consumer_key: String
-            let consumer_secret: String
+        if let oauthConsumerURL {
+            return try await OAuthConsumer.load(from: oauthConsumerURL, session: session)
         }
-
-        let response = try JSONDecoder().decode(ConsumerResponse.self, from: data)
-        return OAuthConsumer(key: response.consumer_key, secret: response.consumer_secret)
+        return .default
     }
 
     /// Gets OAuth1 token using the SSO ticket.
@@ -306,18 +301,6 @@ public struct SSOClient: Sendable {
         connectAPIBaseURL ?? URL(string: "https://connectapi.\(domain)")!
     }
 
-    private func resolvedOAuthConsumerURL() throws -> URL {
-        if let overrideURL = oauthConsumerURL {
-            return overrideURL
-        }
-
-        guard let url = URL(string: Self.oauthConsumerURL) else {
-            throw GarthError.tokenExchangeFailed("Invalid OAuth consumer URL")
-        }
-
-        return url
-    }
-
     // MARK: - Parsing Helpers
 
     /// Safely extracts a regex capture group from HTML using NSString for correct UTF-16 handling.
@@ -428,13 +411,6 @@ public struct SSOClient: Sendable {
 
         return "OAuth \(headerString)"
     }
-}
-
-// MARK: - Supporting Types
-
-private struct OAuthConsumer {
-    let key: String
-    let secret: String
 }
 
 // MARK: - String Extensions

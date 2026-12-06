@@ -25,8 +25,8 @@ public actor GarthClient {
     /// URLSession for network requests
     private let session: URLSession
 
-    /// User-Agent header value (mimics official Garmin app)
-    private let userAgent = "GCM-iOS-5.7.2.1"
+    /// User-Agent header value (mimics official Garmin app; same value as SSO login)
+    private let userAgent = GarminUserAgent.connectMobile
 
     /// Request timeout in seconds
     public var timeout: TimeInterval = 10
@@ -36,14 +36,14 @@ public actor GarthClient {
     ///   - domain: The Garmin domain to use. Defaults to "garmin.com".
     ///   - keychainManager: Keychain manager for token storage. Defaults to shared instance.
     ///   - session: URLSession for network requests. Defaults to shared session.
-    ///   - consumerKey: OAuth consumer key for token exchange.
-    ///   - consumerSecret: OAuth consumer secret for token exchange.
+    ///   - consumerKey: OAuth consumer key for token exchange. Defaults to the embedded consumer.
+    ///   - consumerSecret: OAuth consumer secret for token exchange. Defaults to the embedded consumer.
     public init(
         domain: String = "garmin.com",
         keychainManager: KeychainManager = .shared,
         session: URLSession = .shared,
-        consumerKey: String,
-        consumerSecret: String,
+        consumerKey: String = OAuthConsumer.default.key,
+        consumerSecret: String = OAuthConsumer.default.secret,
         connectAPIBaseURL: URL? = nil
     ) {
         self.domain = domain
