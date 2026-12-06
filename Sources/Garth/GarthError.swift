@@ -26,6 +26,12 @@ public enum GarthError: Error, LocalizedError {
     /// Failed to parse response data
     case parsingError(Error)
 
+    /// The personal API key was rejected (wrong, expired, or deleted)
+    case invalidPersonalAPIKey
+
+    /// The operation needs OAuth tokens, but the client uses a personal API key
+    case unsupportedWithPersonalAPIKey(String)
+
     public var errorDescription: String? {
         switch self {
         case .noOAuth1Token:
@@ -47,6 +53,10 @@ public enum GarthError: Error, LocalizedError {
             return "HTTP error \(statusCode)"
         case .parsingError(let error):
             return "Failed to parse response: \(error.localizedDescription)"
+        case .invalidPersonalAPIKey:
+            return "The personal API key was rejected. It may be wrong, expired, or deleted."
+        case .unsupportedWithPersonalAPIKey(let operation):
+            return "\(operation) is not available when using a personal API key."
         }
     }
 }

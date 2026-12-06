@@ -13,11 +13,14 @@ struct GarminCLI {
         let ssoBaseURL: URL?
         let connectAPIBaseURL: URL?
         let oauthConsumerURL: URL?
+        /// Personal API host override; `nil` means `personal.connectapi.<domain>`.
+        var personalAPIBaseURL: URL? = nil
     }
 
     struct CLIContext {
         let credentialStore: CredentialStore
         let tokenStorage: TokenStorage
+        let apiKeyStore: PersonalAPIKeyStore
         let useFileStore: Bool
         let endpoint: EndpointConfiguration
     }
@@ -38,6 +41,8 @@ struct GarminCLI {
             switch command {
             case "login":
                 try await loginCommand(context: context)
+            case "login-api-key":
+                try await loginAPIKeyCommand(args: parsed.commandArgs, context: context)
             case "profile":
                 try await profileCommand(args: parsed.commandArgs, context: context)
             case "logout":
@@ -74,6 +79,10 @@ struct GarminCLI {
 
         // Check if already logged in
         let tokenManager = TokenManager(storage: context.tokenStorage)
+        if try storedAPIKey(context: context) != nil {
+            print("A personal API key is stored. Use 'logout' first to login with username/password.")
+            return
+        }
         if try await tokenManager.hasTokens() {
             print("Already logged in. Use 'logout' first to login with different credentials.")
             print("Or use 'profile' to verify your login.")
@@ -136,7 +145,65 @@ struct GarminCLI {
         print("Tokens saved to \(storeLabel).")
     }
 
+    static func loginAPIKeyCommand(args: [String], context: CLIContext) async throws {
+        let usage = "Usage: GarminCLI login-api-key [--key-file <path>]"
+        var keyFile: String?
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            if arg == "--key-file", index + 1 < args.count {
+                keyFile = args[index + 1]
+                index += 2
+            } else if arg.hasPrefix("--key-file="), arg.count > "--key-file=".count {
+                keyFile = String(arg.dropFirst("--key-file=".count))
+                index += 1
+            } else {
+                print(usage)
+                exit(arg == "--help" || arg == "-h" ? 0 : 1)
+            }
+        }
+
+        let apiKey: String
+        if let keyFile {
+            let path = resolveOutputPath(keyFile)
+            apiKey = try String(contentsOfFile: path, encoding: .utf8)
+        } else {
+            print("Create a key at https://connect.garmin.com/app/settings/personalApiToken")
+            print("Personal API key: ", terminator: "")
+            apiKey = readLine() ?? ""
+        }
+
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            print("Error: No personal API key provided")
+            exit(1)
+        }
+
+        print("Verifying personal API key...")
+        let client = GarthClient(
+            personalAPIKey: trimmedKey,
+            domain: context.endpoint.domain,
+            connectAPIBaseURL: context.endpoint.personalAPIBaseURL
+        )
+        let token = try await client.personalAPIAuthenticator!.refreshAccessToken()
+
+        try context.apiKeyStore.saveAPIKey(trimmedKey)
+
+        print("Personal API key verified. Access token valid until \(token.expirationDate).")
+        let storeLabel = context.useFileStore ? "local file store" : "Keychain"
+        print("Key saved to \(storeLabel). It is used instead of username/password login until 'logout'.")
+    }
+
     static func refreshCommand(context: CLIContext) async throws {
+        if let apiKey = try storedAPIKey(context: context) {
+            let client = makePersonalAPIClient(apiKey: apiKey, endpoint: context.endpoint)
+            print("Requesting a new personal API access token...")
+            let token = try await client.personalAPIAuthenticator!.refreshAccessToken()
+            print("Token refresh successful!")
+            print("Expires At: \(token.expirationDate)")
+            return
+        }
+
         let tokenManager = TokenManager(storage: context.tokenStorage)
         
         guard try await tokenManager.hasTokens() else {
@@ -168,23 +235,44 @@ struct GarminCLI {
 
     static func profileCommand(args: [String], context: CLIContext) async throws {
         let outputPath = parseOutOption(args: args, usage: "Usage: GarminCLI profile [--out <path>]")
-        let client = try await createGarthClient(
-            tokenStorage: context.tokenStorage,
-            endpoint: context.endpoint
-        )
+        let client = try await createGarthClient(context: context)
 
         // Get profile
         print("Fetching user profile...")
+
+        // The personal API has no social profile endpoint; it offers user settings instead.
+        let path = client.usesPersonalAPIKey
+            ? "/userprofile-service/userprofile/settings"
+            : "/userprofile-service/socialProfile"
 
         let data: Data
         do {
             (data, _) = try await client.request(
                 method: "GET",
                 subdomain: "connectapi",
-                path: "/userprofile-service/socialProfile"
+                path: path
             )
         } catch let GarthError.httpError(statusCode, _) where statusCode == 401 {
             print("Session expired. Please run 'login' again.")
+            return
+        }
+
+        if client.usesPersonalAPIKey {
+            if let outputPath = outputPath {
+                try data.write(to: URL(fileURLWithPath: outputPath))
+                print("Saved raw response to \(outputPath)")
+            }
+            print("\nUser Settings:")
+            print("==============")
+            if let object = try? JSONSerialization.jsonObject(with: data),
+               let pretty = try? JSONSerialization.data(
+                   withJSONObject: object,
+                   options: [.prettyPrinted, .sortedKeys]
+               ) {
+                print(String(decoding: pretty, as: UTF8.self))
+            } else {
+                print(String(data: data, encoding: .utf8) ?? "Unable to decode response")
+            }
             return
         }
 
@@ -224,13 +312,24 @@ struct GarminCLI {
 
         try await tokenManager.clearTokens()
         try? credentialStore.deleteCredentials()
+        try? context.apiKeyStore.deleteAPIKey()
 
         print("Logged out successfully.")
         let storeLabel = context.useFileStore ? "local file store" : "Keychain"
-        print("Tokens and credentials cleared from \(storeLabel).")
+        print("Tokens, credentials, and personal API key cleared from \(storeLabel).")
     }
 
     static func statusCommand(context: CLIContext) async throws {
+        if try storedAPIKey(context: context) != nil {
+            print("Authentication Status")
+            print("====================")
+            print("Mode: Personal API key")
+            print("Host: \(context.endpoint.personalAPIBaseURL?.absoluteString ?? PersonalAPI.baseURL(domain: context.endpoint.domain).absoluteString)")
+            print("")
+            print("Status: Key stored (an access token is requested on each run)")
+            return
+        }
+
         let tokenManager = TokenManager(storage: context.tokenStorage)
 
         let status = try await tokenManager.getTokenStatus()
@@ -266,17 +365,17 @@ struct GarminCLI {
 
     static func listDivesCommand(args: [String], context: CLIContext) async throws {
         let outputPath = parseOutOption(args: args, usage: "Usage: GarminCLI list-dives [--out <path>]")
-        let client = try await createGarthClient(
-            tokenStorage: context.tokenStorage,
-            endpoint: context.endpoint
-        )
+        let client = try await createGarthClient(context: context)
 
         // Fetch dive logs and total count
         print("Fetching dive logs...")
         let diveFetcher = DiveLogFetcher(client: client)
 
         // Fetch total count and activities in parallel
-        async let totalCount = diveFetcher.fetchTotalDiveCount()
+        // The personal API has no lifetime statistics endpoint, so the total is
+        // only shown when the full Connect API is in use.
+        let usesPersonalAPIKey = client.usesPersonalAPIKey
+        async let totalCount: Int? = usesPersonalAPIKey ? nil : diveFetcher.fetchTotalDiveCount()
         async let dives = diveFetcher.fetchDiveLogs(start: 0, limit: 20, outputPath: outputPath)
 
         let (total, activities) = try await (totalCount, dives)
@@ -289,10 +388,12 @@ struct GarminCLI {
     }
 
     static func listDevicesCommand(context: CLIContext) async throws {
-        let client = try await createGarthClient(
-            tokenStorage: context.tokenStorage,
-            endpoint: context.endpoint
-        )
+        let client = try await createGarthClient(context: context)
+
+        guard !client.usesPersonalAPIKey else {
+            print("list-devices is not available with a personal API key (the personal API has no device endpoint).")
+            exit(1)
+        }
 
         print("Fetching registered devices...")
         let deviceFetcher = DeviceListFetcher(client: client)
@@ -307,10 +408,7 @@ struct GarminCLI {
             exit(1)
         }
 
-        let client = try await createGarthClient(
-            tokenStorage: context.tokenStorage,
-            endpoint: context.endpoint
-        )
+        let client = try await createGarthClient(context: context)
 
         // Download activity
         print("Downloading activity \(activityId)...")
@@ -437,6 +535,7 @@ struct GarminCLI {
             return CLIContext(
                 credentialStore: FileCredentialStore(location: location),
                 tokenStorage: FileTokenStorage(location: location),
+                apiKeyStore: FilePersonalAPIKeyStore(location: location),
                 useFileStore: true,
                 endpoint: endpoint
             )
@@ -445,6 +544,7 @@ struct GarminCLI {
         return CLIContext(
             credentialStore: KeychainCredentialStore(),
             tokenStorage: KeychainManager.shared,
+            apiKeyStore: KeychainPersonalAPIKeyStore(),
             useFileStore: false,
             endpoint: endpoint
         )
@@ -485,7 +585,8 @@ struct GarminCLI {
                 domain: domain,
                 ssoBaseURL: ssoBaseURL,
                 connectAPIBaseURL: connectAPIBaseURL,
-                oauthConsumerURL: nil
+                oauthConsumerURL: nil,
+                personalAPIBaseURL: URL(string: "\(scheme)://personal.connectapi.\(domain)")!
             )
         }
 
@@ -493,13 +594,17 @@ struct GarminCLI {
             domain: host,
             ssoBaseURL: endpointURL,
             connectAPIBaseURL: endpointURL,
-            oauthConsumerURL: endpointURL.appendingPathComponent("oauth_consumer.json")
+            oauthConsumerURL: endpointURL.appendingPathComponent("oauth_consumer.json"),
+            personalAPIBaseURL: endpointURL
         )
     }
 
     static func extractDomain(from host: String) -> String {
         if host.hasPrefix("sso.") {
             return String(host.dropFirst("sso.".count))
+        }
+        if host.hasPrefix("personal.connectapi.") {
+            return String(host.dropFirst("personal.connectapi.".count))
         }
         if host.hasPrefix("connectapi.") {
             return String(host.dropFirst("connectapi.".count))
@@ -586,6 +691,7 @@ struct GarminCLI {
 
         Commands:
             login           Login to Garmin Connect with username/password
+            login-api-key   Use a Garmin Connect personal API key instead (--key-file <path>)
             profile         Fetch and display user profile (use --out <path> to save JSON)
             list-dives      Fetch and display dive logs (use --out <path> to save JSON)
             list-devices    List registered devices
@@ -599,6 +705,7 @@ struct GarminCLI {
         Examples:
             GarminCLI login
             GarminCLI --file-store login
+            GarminCLI login-api-key --key-file ~/garmin_api_key
             GarminCLI --endpoint http://localhost:8080 login
             GarminCLI --endpoint https://garmin.cn login
             GarminCLI profile
@@ -623,6 +730,28 @@ struct GarminCLI {
 
         let consumer = try JSONDecoder().decode(Consumer.self, from: data)
         return (consumer.consumer_key, consumer.consumer_secret)
+    }
+
+    static func storedAPIKey(context: CLIContext) throws -> String? {
+        guard let key = try context.apiKeyStore.getAPIKey(), !key.isEmpty else {
+            return nil
+        }
+        return key
+    }
+
+    static func makePersonalAPIClient(apiKey: String, endpoint: EndpointConfiguration) -> GarthClient {
+        GarthClient(
+            personalAPIKey: apiKey,
+            domain: endpoint.domain,
+            connectAPIBaseURL: endpoint.personalAPIBaseURL
+        )
+    }
+
+    static func createGarthClient(context: CLIContext) async throws -> GarthClient {
+        if let apiKey = try storedAPIKey(context: context) {
+            return makePersonalAPIClient(apiKey: apiKey, endpoint: context.endpoint)
+        }
+        return try await createGarthClient(tokenStorage: context.tokenStorage, endpoint: context.endpoint)
     }
 
     static func createGarthClient(tokenStorage: TokenStorage, endpoint: EndpointConfiguration) async throws -> GarthClient {

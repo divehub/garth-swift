@@ -9,8 +9,18 @@ public actor GarthClient {
     /// Optional base URL override for Connect API requests.
     public let connectAPIBaseURL: URL?
 
-    /// Token manager for handling OAuth token lifecycle
-    public let tokenManager: TokenManager
+    /// Token manager for handling OAuth token lifecycle.
+    /// `nil` when the client authenticates with a personal API key.
+    public let tokenManager: TokenManager?
+
+    /// Personal API key authenticator.
+    /// `nil` when the client authenticates with OAuth tokens.
+    public let personalAPIAuthenticator: PersonalAPIAuthenticator?
+
+    /// Whether the client authenticates with a personal API key.
+    public nonisolated var usesPersonalAPIKey: Bool {
+        personalAPIAuthenticator != nil
+    }
 
     /// URLSession for network requests
     private let session: URLSession
@@ -52,6 +62,7 @@ public actor GarthClient {
             keychainManager: keychainManager,
             tokenExchanger: tokenExchanger
         )
+        self.personalAPIAuthenticator = nil
     }
 
     /// Creates a GarthClient with an existing TokenManager.
@@ -67,20 +78,78 @@ public actor GarthClient {
     ) {
         self.domain = domain
         self.tokenManager = tokenManager
+        self.personalAPIAuthenticator = nil
         self.session = session
         self.connectAPIBaseURL = connectAPIBaseURL
+    }
+
+    /// Creates a GarthClient that authenticates with a Garmin Connect personal API key.
+    ///
+    /// The key is exchanged for a 24-hour access token, which is requested again
+    /// when it expires. Requests go to the personal Connect API host
+    /// (`personal.connectapi.<domain>`), which offers a read-only subset of the
+    /// Connect API, including activity lists and original activity file downloads.
+    /// - Parameters:
+    ///   - personalAPIKey: The key created at Garmin Connect > Settings > Personal API Token.
+    ///   - domain: The Garmin domain to use. Defaults to "garmin.com".
+    ///   - session: URLSession for network requests.
+    ///   - connectAPIBaseURL: Base URL override. Defaults to `https://personal.connectapi.<domain>`.
+    ///   - initialToken: A previously issued access token to reuse while it is valid.
+    public init(
+        personalAPIKey: String,
+        domain: String = "garmin.com",
+        session: URLSession = .shared,
+        connectAPIBaseURL: URL? = nil,
+        initialToken: PersonalAccessToken? = nil
+    ) {
+        let baseURL = connectAPIBaseURL ?? PersonalAPI.baseURL(domain: domain)
+        let fetcher = PersonalAPITokenExchanger(baseURL: baseURL, session: session)
+        self.init(
+            personalAPIAuthenticator: PersonalAPIAuthenticator(
+                apiKey: personalAPIKey,
+                fetcher: fetcher,
+                initialToken: initialToken
+            ),
+            domain: domain,
+            session: session,
+            connectAPIBaseURL: baseURL
+        )
+    }
+
+    /// Creates a GarthClient with an existing personal API authenticator.
+    /// - Parameters:
+    ///   - personalAPIAuthenticator: Pre-configured authenticator.
+    ///   - domain: The Garmin domain to use.
+    ///   - session: URLSession for network requests.
+    ///   - connectAPIBaseURL: Base URL override. Defaults to `https://personal.connectapi.<domain>`.
+    public init(
+        personalAPIAuthenticator: PersonalAPIAuthenticator,
+        domain: String = "garmin.com",
+        session: URLSession = .shared,
+        connectAPIBaseURL: URL? = nil
+    ) {
+        self.domain = domain
+        self.tokenManager = nil
+        self.personalAPIAuthenticator = personalAPIAuthenticator
+        self.session = session
+        self.connectAPIBaseURL = connectAPIBaseURL ?? PersonalAPI.baseURL(domain: domain)
     }
 
     // MARK: - Authentication Status
 
     /// Checks if the client is authenticated (has valid tokens).
+    /// With a personal API key, this reports whether a valid access token is cached.
     public func isAuthenticated() async throws -> Bool {
-        try await tokenManager.hasValidOAuth2Token()
+        if let authenticator = personalAPIAuthenticator {
+            return await authenticator.hasValidToken
+        }
+        return try await oauthTokenManager("Token status").hasValidOAuth2Token()
     }
 
-    /// Returns the current token status.
+    /// Returns the current OAuth token status.
+    /// - Throws: `GarthError.unsupportedWithPersonalAPIKey` for a personal API key client.
     public func getTokenStatus() async throws -> TokenManager.TokenStatus {
-        try await tokenManager.getTokenStatus()
+        try await oauthTokenManager("OAuth token status").getTokenStatus()
     }
 
     // MARK: - Token Management
@@ -88,24 +157,45 @@ public actor GarthClient {
     /// Saves tokens after successful login.
     /// Call this after completing the SSO login flow to persist tokens.
     public func saveTokens(oauth1Token: OAuth1Token, oauth2Token: OAuth2Token) async throws {
-        try await tokenManager.saveTokens(oauth1Token: oauth1Token, oauth2Token: oauth2Token)
+        try await oauthTokenManager("Saving OAuth tokens")
+            .saveTokens(oauth1Token: oauth1Token, oauth2Token: oauth2Token)
     }
 
     /// Clears all stored tokens (logout).
+    /// With a personal API key, this drops the cached access token; the key itself
+    /// is not stored by the client.
     public func logout() async throws {
-        try await tokenManager.clearTokens()
+        if let authenticator = personalAPIAuthenticator {
+            await authenticator.invalidate()
+            return
+        }
+        try await oauthTokenManager("Logout").clearTokens()
     }
 
     /// Forces a refresh of the OAuth2 token.
     @discardableResult
     public func refreshToken() async throws -> OAuth2Token {
-        try await tokenManager.refreshOAuth2Token()
+        try await oauthTokenManager("OAuth2 token refresh").refreshOAuth2Token()
+    }
+
+    private func oauthTokenManager(_ operation: String) throws -> TokenManager {
+        guard let tokenManager else {
+            throw GarthError.unsupportedWithPersonalAPIKey(operation)
+        }
+        return tokenManager
+    }
+
+    private func authorizationHeader() async throws -> String {
+        if let authenticator = personalAPIAuthenticator {
+            return try await authenticator.validAccessToken().authorizationHeader
+        }
+        return try await oauthTokenManager("API request").getValidOAuth2Token().authorizationHeader
     }
 
     // MARK: - API Requests
 
     /// Makes an authenticated request to the Garmin Connect API.
-    /// Automatically refreshes the OAuth2 token if expired.
+    /// Automatically refreshes the OAuth2 token, or the personal API access token, if expired.
     /// - Parameters:
     ///   - method: HTTP method (GET, POST, PUT, DELETE, etc.)
     ///   - subdomain: API subdomain (e.g., "connectapi", "connect")
@@ -120,9 +210,41 @@ public actor GarthClient {
         body: Data? = nil,
         additionalHeaders: [String: String]? = nil
     ) async throws -> (Data, HTTPURLResponse) {
-        // Get a valid OAuth2 token (auto-refreshes if needed)
-        let oauth2Token = try await tokenManager.getValidOAuth2Token()
+        let (data, response) = try await send(
+            method: method,
+            subdomain: subdomain,
+            path: path,
+            body: body,
+            additionalHeaders: additionalHeaders,
+            authorization: try await authorizationHeader()
+        )
 
+        // A personal API access token can be revoked before it expires (for
+        // example when its key is replaced). Fetch a new one and retry once.
+        if response.statusCode == 401, let authenticator = personalAPIAuthenticator {
+            await authenticator.invalidate()
+            let retried = try await send(
+                method: method,
+                subdomain: subdomain,
+                path: path,
+                body: body,
+                additionalHeaders: additionalHeaders,
+                authorization: try await authenticator.validAccessToken().authorizationHeader
+            )
+            return try validate(retried)
+        }
+
+        return try validate((data, response))
+    }
+
+    private func send(
+        method: String,
+        subdomain: String,
+        path: String,
+        body: Data?,
+        additionalHeaders: [String: String]?,
+        authorization: String
+    ) async throws -> (Data, HTTPURLResponse) {
         let url: URL
         if subdomain == "connectapi", let baseURL = connectAPIBaseURL {
             url = try resolveConnectAPIURL(baseURL: baseURL, path: path)
@@ -138,7 +260,7 @@ public actor GarthClient {
         request.httpMethod = method
         request.timeoutInterval = timeout
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(oauth2Token.authorizationHeader, forHTTPHeaderField: "Authorization")
+        request.setValue(authorization, forHTTPHeaderField: "Authorization")
 
         if let body = body {
             request.httpBody = body
@@ -159,12 +281,16 @@ public actor GarthClient {
             throw GarthError.invalidResponse
         }
 
+        return (data, httpResponse)
+    }
+
+    private func validate(_ result: (Data, HTTPURLResponse)) throws -> (Data, HTTPURLResponse) {
+        let (data, httpResponse) = result
         guard (200...299).contains(httpResponse.statusCode) else {
             let message = String(data: data, encoding: .utf8)
             throw GarthError.httpError(statusCode: httpResponse.statusCode, message: message)
         }
-
-        return (data, httpResponse)
+        return result
     }
 
     /// Makes a GET request to the Connect API.
